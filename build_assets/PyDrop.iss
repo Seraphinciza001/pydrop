@@ -3,7 +3,7 @@
 ; Prend le dossier construit par PyInstaller (build_assets\dist3\PyDrop) et produit PyDrop-Setup.exe
 
 #define AppName "PyDrop"
-#define AppVersion "1.9.0"
+#define AppVersion "2.0.0"
 #define AppPublisher "Seraphin"
 #define Source "dist3\PyDrop"
 
@@ -60,6 +60,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\PyDrop.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\PyDrop.exe"; Description: "Lancer PyDrop"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\PyDrop.exe"; Flags: nowait skipifnotsilent
 
 [UninstallRun]
 ; Retire le menu « Envoyer avec PyDrop » de l'Explorateur

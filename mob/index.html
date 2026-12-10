@@ -1993,6 +1993,84 @@ $('#rcText').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); $('
   pad.addEventListener('touchcancel', end, { passive: false });
 })();
 
+// ---------- mise à jour automatique (style Telegram / cascade fin) ----------
+(() => {
+  let majBar = null;
+  function placeMaj() {
+    if (!majBar) return;
+    const nav = $('#tabbar');
+    const r = nav && !nav.hidden && getComputedStyle(nav).display !== 'none' ? nav.getBoundingClientRect() : null;
+    majBar.style.bottom = (r && r.height > 0) ? (window.innerHeight - r.top + 8) + 'px' : 'calc(12px + env(safe-area-inset-bottom))';
+  }
+  function showMaj(e) {
+    if (!e || !e.etat || e.etat === 'aucune') {
+      if (majBar) { majBar.remove(); majBar = null; }
+      return;
+    }
+    if (!document.body) return;
+    if (!majBar) {
+      const st = document.createElement('style');
+      st.textContent =
+        '.pdmaj{position:fixed;left:12px;right:12px;z-index:85;font-family:inherit;animation:pdmajIn .35s cubic-bezier(.2,.9,.3,1.2) both}'
+        + '@keyframes pdmajIn{from{opacity:0;transform:translateY(16px) scale(.97)}to{opacity:1;transform:none}}'
+        + '.pdmaj-row{display:flex;align-items:center;gap:10px;width:100%;border:1px solid rgba(56,189,248,.35);border-radius:16px;padding:10px 14px;background:#0f172a;color:#fff;font-size:13px;font-weight:600;text-align:left;box-shadow:0 12px 28px -8px rgba(0,0,0,.6);position:relative;overflow:hidden;-webkit-tap-highlight-color:transparent}'
+        + '.pdmaj-row b{color:#38bdf8}.pdmaj-dl b{color:#fff}'
+        + '.pdmaj-ico{position:relative;width:30px;height:30px;flex:none;border-radius:50%;display:flex;align-items:center;justify-content:center;background:rgba(56,189,248,.18);color:#38bdf8}'
+        + '.pdmaj-ico svg{width:17px;height:17px}.pdmaj-txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.pdmaj-fl{opacity:.65;font-size:18px;line-height:1}'
+        + '.pdmaj-fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#0284c7,#38bdf8,#f68b1e);transition:width .3s ease;z-index:0;overflow:hidden}'
+        + '.pdmaj-row>*:not(.pdmaj-fill){position:relative;z-index:1}'
+        + '.pdmaj-fill::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent);animation:pdmajShine 1.2s linear infinite}'
+        + '@keyframes pdmajShine{from{transform:translateX(-100%)}to{transform:translateX(100%)}}'
+        + '.pdmaj-ring{position:absolute;inset:0;width:30px!important;height:30px!important;opacity:.75;animation:pdmajSpin 1s linear infinite}@keyframes pdmajSpin{to{transform:rotate(360deg)}}'
+        + '.pdmaj-arr{display:flex;animation:pdmajBob 1s ease-in-out infinite}@keyframes pdmajBob{0%,100%{transform:translateY(-2px)}50%{transform:translateY(2px)}}'
+        + '.pdmaj-install{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;border:0;border-radius:18px;padding:12px 16px;color:#fff;font-size:15px;font-weight:800;text-align:left;background:linear-gradient(135deg,#0284c7,#0ea5e9 52%,#f68b1e);animation:pdmajPulse 2s ease-in-out infinite;-webkit-tap-highlight-color:transparent}'
+        + '.pdmaj-install svg{width:22px;height:22px;flex:none}.pdmaj-install small{display:block;font-size:11px;font-weight:600;opacity:.9}'
+        + '@keyframes pdmajPulse{0%,100%{box-shadow:0 12px 28px -8px rgba(14,165,233,.6)}50%{box-shadow:0 12px 34px -4px rgba(246,139,30,.9)}}'
+        + '@media (prefers-reduced-motion:reduce){.pdmaj,.pdmaj-fill::after,.pdmaj-ring,.pdmaj-arr,.pdmaj-install{animation:none}}';
+      document.head.appendChild(st);
+      majBar = document.createElement('div');
+      majBar.className = 'pdmaj';
+      majBar.setAttribute('role', 'status');
+      document.body.appendChild(majBar);
+      window.addEventListener('resize', placeMaj);
+    }
+    const v = e.version ? ' ' + esc(e.version) : '';
+    const sz = e.taille_mo ? ' (' + esc(e.taille_mo) + ' Mo)' : '';
+    const arrow = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m6 11 6 6 6-6"/><path d="M5 20h14"/></svg>';
+    if (e.etat === 'dispo' || e.etat === 'erreur') {
+      majBar.innerHTML = '<button type="button" class="pdmaj-row"><span class="pdmaj-ico">' + arrow + '</span><span class="pdmaj-txt">'
+        + (e.etat === 'erreur' ? 'Téléchargement interrompu · <b>Réessayer</b>' : 'Version' + v + ' disponible' + sz + ' · <b>Mettre à jour</b>')
+        + '</span><span class="pdmaj-fl">›</span></button>';
+      majBar.firstChild.onclick = () => {
+        showMaj({ ...e, etat: 'telechargement', progres: 0 });
+        try { NATIVE && NATIVE.updateDownload(); } catch (x) {}
+      };
+    } else if (e.etat === 'telechargement') {
+      const p = Math.max(0, Math.min(100, parseInt(e.progres, 10) || 0));
+      let row = majBar.querySelector('.pdmaj-dl');
+      if (!row) {
+        majBar.innerHTML = '<div class="pdmaj-row pdmaj-dl"><span class="pdmaj-fill" style="width:4%"></span>'
+          + '<span class="pdmaj-ico"><svg class="pdmaj-ring" viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M15 2a13 13 0 0 1 13 13"/></svg>'
+          + '<span class="pdmaj-arr">' + arrow + '</span></span>'
+          + '<span class="pdmaj-txt">Téléchargement de la mise à jour…</span><b class="pdmaj-pc">0 %</b></div>';
+        row = majBar.firstChild;
+      }
+      row.querySelector('.pdmaj-fill').style.width = Math.max(p, 4) + '%';
+      row.querySelector('.pdmaj-pc').textContent = p + ' %';
+    } else if (e.etat === 'pret') {
+      if (!majBar.querySelector('.pdmaj-install')) {
+        majBar.innerHTML = '<button type="button" class="pdmaj-install">'
+          + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M12 7v7"/><path d="m9 11 3 3 3-3"/><path d="M10 18h4"/></svg>'
+          + '<span>Installer la mise à jour' + v + '<small>Vos réglages sont conservés</small></span></button>';
+        majBar.firstChild.onclick = () => { try { NATIVE && NATIVE.updateInstall(); } catch (x) {} };
+      }
+    }
+    placeMaj();
+  }
+  window.pydropUpdate = showMaj;
+  window.pydropPlaceUpdate = placeMaj;
+})();
+
 // ---------- démarrage ----------
 if (isServed()) startMain(location.origin);
 else if (NATIVE) {
@@ -2002,7 +2080,10 @@ else if (NATIVE) {
 }
 else if (store.get('pydrop_hub')) startMain(store.get('pydrop_hub'));
 else showSetup();
-if (NATIVE) window.pydropCheckShare();
+if (NATIVE) {
+  window.pydropCheckShare();
+  if (NATIVE.updateState) { try { window.pydropUpdate(JSON.parse(NATIVE.updateState())); } catch (x) {} }
+}
 setInterval(() => { if (hub) refreshPeers(); }, 4000);
 setInterval(checkAlive, 10000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) window.pydropResume(); });

@@ -41,7 +41,15 @@ except Exception:  # autre système que Windows
     winctl = None
 
 APP = "pydrop"
+APP_VERSION = "2.0.0"
+GITHUB_REPO = "Seraphinciza001/pydrop"
+UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 VERSION = 2
+
+
+def parse_semver(raw: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(raw or ""))[:4]]
+    return tuple(nums) if nums else (0,)
 DISCOVERY_PORT = 47474
 DEFAULT_PORT = 8765
 ANNOUNCE_EVERY = 2.0
@@ -768,6 +776,14 @@ class Node:
         self.pending_share = []  # éléments reçus du menu Windows, en attente de l'interface
         self.share_timer = None
         self.ui_sockets = set()
+        self.update_state = {
+            "etat": "aucune", "progres": 0, "version": "", "current": APP_VERSION,
+            "size_mb": "", "notes": "", "url": "", "html_url": "", "expected_size": 0,
+        }
+        self.update_file: Path | None = None
+        self.update_downloading = False
+        self.update_notified_ver = ""
+        self.update_dir = Path(tempfile.gettempdir()) / "pydrop-updates"
         self.history = cfg.load_history()
         self.stage_dir = Path(tempfile.gettempdir()) / f"pydrop-stage-{cfg.id[:8]}"
         shutil.rmtree(self.stage_dir, ignore_errors=True)
@@ -1964,20 +1980,15 @@ class Node:
         self.bring_to_front()
 
     def bring_to_front(self):
+        if winctl and winctl.bring_window_to_front("PyDrop"):
+            return
         window = self.window
         if not window:
             return
-
-        def show():
-            try:
-                window.restore()
-                window.on_top = True
-                time.sleep(0.3)
-                window.on_top = False
-            except Exception as e:
-                print("bring_to_front:", e)
-
-        threading.Thread(target=show, daemon=True).start()
+        try:
+            window.restore()
+        except Exception as e:
+            print("bring_to_front:", e)
 
     async def h_stage(self, request):
         # Fichier envoyé par l'interface locale vers un téléphone : on le prépare puis on le propose
@@ -2245,6 +2256,8 @@ class Node:
             "clip_auto": self.cfg.clip_auto, "allow_remote": self.cfg.allow_remote, "clips": self.clips[:20],
             "notif_toast": self.cfg.notif_toast, "notif_muted": self.cfg.notif_muted, "notifs": self.notifs[:50],
             "native_window": bool(self.window),
+            "app_version": APP_VERSION,
+            "update": self.update_public(),
             "share": self.pending_share,
             "incoming": [{"req_id": k, "from": v["from"]} for k, v in self.pending_in.items()],
         })
@@ -2421,6 +2434,32 @@ class Node:
         elif t == "clear_history":
             self.history = []
             self.cfg.save_history(self.history)
+        elif t == "update_check":
+            asyncio.ensure_future(self.check_update(manual=True))
+        elif t == "update_download":
+            asyncio.ensure_future(self.download_update())
+        elif t == "update_install":
+            self.install_update()
+
+    def _invoke_dialog(self, fn):
+        """Exécute une boîte de dialogue sur le thread STA WinForms (évite les deadlocks COM)."""
+        if sys.platform.startswith("win") and self.window:
+            try:
+                from webview.platforms import winforms as wf
+                form = wf.BrowserView.instances.get(self.window.uid)
+                if form and getattr(form, "InvokeRequired", False):
+                    from System import Func, Object
+                    box = [None]
+
+                    def _call():
+                        box[0] = fn()
+                        return None
+
+                    form.Invoke(Func[Object](_call))
+                    return box[0]
+            except Exception:
+                pass
+        return fn()
 
     async def folder_dialog(self, directory):
         if not self.window:
@@ -2430,7 +2469,7 @@ class Node:
         dialog = getattr(webview, "FileDialog", None)
         kind = dialog.FOLDER if dialog else webview.FOLDER_DIALOG
         result = await self.loop.run_in_executor(
-            None, lambda: self.window.create_file_dialog(kind, directory=directory))
+            None, lambda: self._invoke_dialog(lambda: self.window.create_file_dialog(kind, directory=directory)))
         if not result:
             return None
         return result[0] if isinstance(result, (list, tuple)) else result
@@ -2442,7 +2481,7 @@ class Node:
         dialog = getattr(webview, "FileDialog", None)
         kind = dialog.OPEN if dialog else webview.OPEN_DIALOG
         result = await self.loop.run_in_executor(
-            None, lambda: self.window.create_file_dialog(kind, allow_multiple=True))
+            None, lambda: self._invoke_dialog(lambda: self.window.create_file_dialog(kind, allow_multiple=True)))
         return list(result or [])
 
     async def choose_folder(self):
@@ -2482,6 +2521,200 @@ class Node:
         except Exception as e:
             self.ui_send({"type": "error", "message": f"Menu Windows : {e}"})
         self.ui_send({"type": "shell_integration", "value": value})
+
+    # -- mises à jour automatiques (GitHub Releases, style Telegram) ----------
+
+    def update_public(self) -> dict:
+        s = self.update_state
+        return {
+            "etat": s["etat"],
+            "progres": s["progres"],
+            "version": s["version"],
+            "current": APP_VERSION,
+            "size_mb": s["size_mb"],
+            "notes": s["notes"],
+            "html_url": s["html_url"],
+        }
+
+    def _emit_update(self):
+        self.ui_send({"type": "update", **self.update_public()})
+
+    def _valid_setup_file(self, path: Path, expected_size: int = 0) -> bool:
+        try:
+            if not path.is_file():
+                return False
+            st = path.stat()
+            if st.st_size < 500_000:
+                return False
+            if expected_size > 0 and st.st_size != expected_size:
+                return False
+            with open(path, "rb") as f:
+                return f.read(2) == b"MZ"
+        except OSError:
+            return False
+
+    async def update_watcher(self):
+        await asyncio.sleep(5)
+        while True:
+            try:
+                await self.check_update(manual=False)
+            except Exception as e:
+                print("Vérification mise à jour :", e)
+            await asyncio.sleep(4 * 3600)
+
+    async def check_update(self, manual: bool = False):
+        if self.update_downloading:
+            return
+        # Nettoie les anciens installateurs déjà dépassés
+        try:
+            if self.update_dir.exists():
+                for f in self.update_dir.glob("PyDrop-Setup-*.exe"):
+                    m = re.search(r"PyDrop-Setup-(.+)\.exe$", f.name)
+                    if m and parse_semver(m.group(1)) <= parse_semver(APP_VERSION):
+                        f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": f"PyDrop/{APP_VERSION}"}
+        try:
+            async with self.http.get(UPDATE_API_URL, headers=headers,
+                                     timeout=ClientTimeout(total=10)) as r:
+                if r.status != 200:
+                    if manual:
+                        self.ui_send({"type": "update_checked", "error": True, "current": APP_VERSION})
+                    return
+                rel = await r.json()
+        except Exception:
+            if manual:
+                self.ui_send({"type": "update_checked", "error": True, "current": APP_VERSION})
+            return
+
+        tag = str(rel.get("tag_name") or "").strip()
+        remote_ver = tag.lstrip("vV")
+        if not remote_ver or parse_semver(remote_ver) <= parse_semver(APP_VERSION):
+            if manual:
+                self.ui_send({"type": "update_checked", "up_to_date": True, "current": APP_VERSION})
+            return
+
+        assets = rel.get("assets") or []
+        asset = next((a for a in assets if str(a.get("name", "")).lower() == "pydrop-setup.exe"), None)
+        if not asset:
+            asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".exe")
+                          and "setup" in str(a.get("name", "")).lower()), None)
+        if not asset:
+            if manual:
+                self.ui_send({"type": "update_checked", "up_to_date": True, "current": APP_VERSION})
+            return
+
+        url = str(asset.get("browser_download_url") or "")
+        size = int(asset.get("size") or 0)
+        size_mb = f"{size / (1024 * 1024):.1f}".replace(".", ",") if size > 0 else ""
+        notes = str(rel.get("body") or "").strip()[:300]
+        html_url = str(rel.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases/latest")
+
+        self.update_dir.mkdir(parents=True, exist_ok=True)
+        target = self.update_dir / f"PyDrop-Setup-{remote_ver}.exe"
+        already = self._valid_setup_file(target, size)
+        self.update_file = target if already else None
+        self.update_state.update({
+            "etat": "pret" if already else "dispo",
+            "progres": 100 if already else 0,
+            "version": remote_ver,
+            "size_mb": size_mb,
+            "notes": notes,
+            "url": url,
+            "html_url": html_url,
+            "expected_size": size,
+        })
+        self._emit_update()
+        if winctl and self.update_notified_ver != remote_ver:
+            self.update_notified_ver = remote_ver
+            winctl.show_toast(
+                "Mise à jour PyDrop",
+                f"Version {remote_ver} disponible" + (f" ({size_mb} Mo)" if size_mb else ""),
+                "Ouvrez PyDrop pour télécharger et installer la nouvelle version."
+            )
+
+    async def download_update(self):
+        if self.update_downloading or not self.update_state.get("url"):
+            return
+        if self.update_state["etat"] == "pret" and self.update_file and self._valid_setup_file(
+                self.update_file, self.update_state.get("expected_size", 0)):
+            self._emit_update()
+            return
+        ver = self.update_state["version"]
+        url = self.update_state["url"]
+        expected = self.update_state.get("expected_size", 0)
+        self.update_downloading = True
+        self.update_state["etat"] = "telechargement"
+        self.update_state["progres"] = 0
+        self._emit_update()
+
+        self.update_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.update_dir / f"PyDrop-Setup-{ver}.exe"
+        part = self.update_dir / f"PyDrop-Setup-{ver}.exe.part"
+        headers = {"User-Agent": f"PyDrop/{APP_VERSION}"}
+        try:
+            async with self.http.get(url, headers=headers, allow_redirects=True,
+                                     timeout=ClientTimeout(total=600, sock_read=30)) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
+                total = int(r.headers.get("Content-Length") or expected or 0)
+                done = 0
+                last_pct = -1
+                with open(part, "wb") as f:
+                    async for chunk in r.content.iter_chunked(128 * 1024):
+                        f.write(chunk)
+                        done += len(chunk)
+                        pct = min(99, int(done * 100 / total)) if total > 0 else 50
+                        if pct != last_pct:
+                            last_pct = pct
+                            self.update_state["progres"] = pct
+                            self._emit_update()
+            dest.unlink(missing_ok=True)
+            part.replace(dest)
+            if not self._valid_setup_file(dest, expected):
+                dest.unlink(missing_ok=True)
+                raise RuntimeError("Installateur incomplet ou invalide")
+            self.update_file = dest
+            self.update_state["etat"] = "pret"
+            self.update_state["progres"] = 100
+            self._emit_update()
+        except Exception as e:
+            print("Téléchargement mise à jour :", e)
+            part.unlink(missing_ok=True)
+            self.update_state["etat"] = "erreur"
+            self.update_state["progres"] = 0
+            self._emit_update()
+        finally:
+            self.update_downloading = False
+
+    def install_update(self):
+        dest = self.update_file
+        if not dest or not self._valid_setup_file(dest, self.update_state.get("expected_size", 0)):
+            self.update_state["etat"] = "dispo"
+            self.update_state["progres"] = 0
+            self._emit_update()
+            return
+        try:
+            subprocess.Popen(
+                [str(dest), "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS", "/NORESTART"],
+                close_fds=True,
+            )
+        except Exception as e:
+            print("Lancement installateur :", e)
+            self.ui_send({"type": "error", "message": f"Impossible de lancer la mise à jour : {e}"})
+            return
+
+        def _quit_soon():
+            time.sleep(0.5)
+            try:
+                if self.window:
+                    self.window.destroy()
+            except Exception:
+                pass
+            os._exit(0)
+
+        threading.Thread(target=_quit_soon, daemon=True).start()
 
     # -- fichiers statiques ----------------------------------------------------
 
@@ -2561,6 +2794,7 @@ class Node:
         asyncio.ensure_future(self.housekeeping())
         asyncio.ensure_future(self.static_poller())
         asyncio.ensure_future(self.clip_watcher())
+        asyncio.ensure_future(self.update_watcher())
         if not self.profile:
             asyncio.ensure_future(self.safe_apply_shell())
         print(f"PyDrop « {self.cfg.name} » prêt sur le port {self.port}")

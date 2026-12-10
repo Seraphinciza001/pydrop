@@ -27,8 +27,12 @@ android {
         applicationId 'com.seraphin.pydrop'
         minSdk 24
         targetSdk 33
-        versionCode 14
-        versionName '1.9.1'
+        versionCode 15
+        versionName '2.0.0'
+    }
+
+    buildFeatures {
+        buildConfig true
     }
 
     signingConfigs {
@@ -85,4 +89,6 @@ dependencies {
     implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'
     // Connexion à YouTube : permet de ne pas signaler la WebView à Google
     implementation 'androidx.webkit:webkit:1.7.0'
+    // FileProvider pour l'installation directe des mises à jour APK
+    implementation 'androidx.core:core:1.10.1'
 }

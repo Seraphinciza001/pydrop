@@ -174,6 +174,8 @@ public class MainActivity extends Activity {
         }
 
         handleShareIntent(getIntent());
+        UpdateManager.setListener(json -> js("window.pydropUpdate && window.pydropUpdate(" + json + ")"));
+        UpdateManager.check(this, false);
         web.loadUrl("file:///android_asset/www/index.html");
     }
 
@@ -390,10 +392,13 @@ public class MainActivity extends Activity {
             pendingInstall = null;
             openUri(uri);  // APK simple ou paquet .apks
         }
+        UpdateManager.resumeInstall(this);
+        UpdateManager.check(this, false);
     }
 
     @Override
     protected void onDestroy() {
+        UpdateManager.setListener(null);
         try {
             unregisterReceiver(installReceiver);
         } catch (Exception ignored) {
@@ -526,6 +531,31 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ pont JS
 
     private class Bridge {
+        @JavascriptInterface
+        public String appVersion() {
+            return BuildConfig.VERSION_NAME;
+        }
+
+        @JavascriptInterface
+        public String updateState() {
+            return UpdateManager.stateJson();
+        }
+
+        @JavascriptInterface
+        public void updateCheck() {
+            UpdateManager.check(MainActivity.this, true);
+        }
+
+        @JavascriptInterface
+        public void updateDownload() {
+            UpdateManager.download(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void updateInstall() {
+            runOnUiThread(() -> UpdateManager.install(MainActivity.this));
+        }
+
         @JavascriptInterface
         public String deviceName() {
             String maker = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER;
