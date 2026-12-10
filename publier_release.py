@@ -107,17 +107,33 @@ def main():
             "prerelease": False,
         })
 
-    # Supprimer les anciens assets portant le même nom avant ré-upload
-    existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
+    # Garder les assets déjà envoyés avec la même taille (sauf --force), réessayer en cas d'erreur réseau
+    force = "--force" in sys.argv
+    existing = {a["name"]: a for a in rel.get("assets", [])}
     uploaded = 0
     for name in ASSETS:
         p = DIST_DIR / name
         if not p.is_file():
             continue
-        if name in existing:
-            api_json("DELETE", f"https://api.github.com/repos/{REPO}/releases/assets/{existing[name]}", token)
-        upload_asset(rel["upload_url"], token, p)
-        uploaded += 1
+        size = p.stat().st_size
+        cur = existing.get(name)
+        if cur and not force and cur.get("state") == "uploaded" and int(cur.get("size") or 0) == size:
+            print(f"  Déjà présent : {name} ({size / (1024 * 1024):.1f} Mo)")
+            uploaded += 1
+            continue
+        for attempt in range(1, 4):
+            try:
+                cur_rel = api_json("GET", f"https://api.github.com/repos/{REPO}/releases/{rel['id']}", token)
+                for a in cur_rel.get("assets", []):
+                    if a["name"] == name:
+                        api_json("DELETE", f"https://api.github.com/repos/{REPO}/releases/assets/{a['id']}", token)
+                upload_asset(rel["upload_url"], token, p)
+                uploaded += 1
+                break
+            except Exception as e:
+                print(f"    Tentative {attempt}/3 échouée pour {name} : {e}")
+                if attempt == 3:
+                    raise
 
     print(f"\nRelease {tag} publiée avec succès ({uploaded} fichiers) !")
     print(rel.get("html_url", f"https://github.com/{REPO}/releases/tag/{tag}"))
